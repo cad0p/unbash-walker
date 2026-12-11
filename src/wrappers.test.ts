@@ -53,10 +53,86 @@ describe("expandWrapperCommands", () => {
       assert.ok(out.includes("cmd a b"), `got: ${JSON.stringify(out)}`);
     });
 
+    it("keeps a quoted sh -c script whole under sudo", () => {
+      const out = expanded("sudo sh -c 'rm -rf /'");
+      assert.ok(out.includes("rm -rf /"), `got: ${JSON.stringify(out)}`);
+      assert.ok(
+        !out.includes("rm"),
+        `bare rm surfaced: ${JSON.stringify(out)}`,
+      );
+    });
+
+    it("keeps a quoted argument as one word under sudo", () => {
+      const out = expanded("sudo rm 'my file'");
+      assert.ok(out.includes("rm my file"), `got: ${JSON.stringify(out)}`);
+      assert.ok(
+        !out.some((s) => s.startsWith("my ") || s === "rm my"),
+        `got: ${JSON.stringify(out)}`,
+      );
+    });
+
+    it("does not split a quoted argument at a separator under sudo", () => {
+      const out = expanded("sudo echo 'a; rm -rf /'");
+      assert.ok(
+        !out.includes("rm -rf /"),
+        `quoted text surfaced as a command: ${JSON.stringify(out)}`,
+      );
+    });
+
     it("handles sudo flags with value args", () => {
       // -u root consumes a value; sub-command starts after it.
       const out = expanded("sudo -u root rm /tmp/x");
       assert.ok(out.includes("rm /tmp/x"), `got: ${JSON.stringify(out)}`);
+    });
+  });
+
+  describe("run0", () => {
+    it("strips run0 and exposes the inner command", () => {
+      const out = expanded("run0 rm /tmp/x");
+      assert.ok(out.includes("rm /tmp/x"), `got: ${JSON.stringify(out)}`);
+    });
+
+    it("skips short options that take a separate value", () => {
+      const out = expanded("run0 -u root -g wheel -D /etc rm /tmp/x");
+      assert.ok(out.includes("rm /tmp/x"), `got: ${JSON.stringify(out)}`);
+    });
+
+    it("skips long options that take a separate value", () => {
+      const out = expanded(
+        "run0 --user root --setenv FOO=bar --property CPUQuota=50% rm /tmp/x",
+      );
+      assert.ok(out.includes("rm /tmp/x"), `got: ${JSON.stringify(out)}`);
+    });
+
+    it("skips long options written as --opt=value", () => {
+      const out = expanded("run0 --chdir=/etc --unit=x rm /tmp/x");
+      assert.ok(out.includes("rm /tmp/x"), `got: ${JSON.stringify(out)}`);
+    });
+
+    it("skips boolean options without eating the command", () => {
+      const out = expanded("run0 --pipe -n --via-shell rm /tmp/x");
+      assert.ok(out.includes("rm /tmp/x"), `got: ${JSON.stringify(out)}`);
+    });
+
+    it("expands through nested sh -c", () => {
+      const out = expanded(
+        "run0 sh -c 'rm -f /etc/x; systemctl daemon-reload'",
+      );
+      assert.ok(out.includes("rm -f /etc/x"), `got: ${JSON.stringify(out)}`);
+      assert.ok(
+        out.includes("systemctl daemon-reload"),
+        `got: ${JSON.stringify(out)}`,
+      );
+    });
+
+    it("yields no sub-command for bare run0 (interactive shell)", () => {
+      const out = expanded("run0 --pty");
+      assert.deepEqual(out, ["run0 --pty"]);
+    });
+
+    it("does not expand run0 when it is only an argument", () => {
+      const out = expanded("echo run0 rm /tmp/x");
+      assert.deepEqual(out, ["echo run0 rm /tmp/x"]);
     });
   });
 
@@ -90,6 +166,14 @@ describe("expandWrapperCommands", () => {
       const out = expanded("find . -exec rm {} \\;");
       assert.ok(
         out.some((s) => s.startsWith("rm")),
+        `got: ${JSON.stringify(out)}`,
+      );
+    });
+
+    it("keeps a quoted sh -c script whole inside find -exec", () => {
+      const out = expanded("find . -exec sh -c 'rm -rf \"$1\"' _ {} \\;");
+      assert.ok(
+        out.some((s) => s.startsWith("rm -rf")),
         `got: ${JSON.stringify(out)}`,
       );
     });

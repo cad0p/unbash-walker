@@ -16,7 +16,7 @@ import type { CommandRef } from "./types.ts";
  * - "passthrough": The first non-flag/non-var-assignment argument (and everything
  *   after it) is a sub-command with its own arguments. Flags that consume a value
  *   are listed in `flagArgs` so we can skip past their values.
- *   Examples: xargs, sudo, nice, nohup, env, strace
+ *   Examples: xargs, sudo, run0, nice, nohup, env, strace
  *
  * - "flag": A specific flag (e.g. `-c`) takes a string argument that is parsed
  *   as a bash script. The resulting commands are extracted and checked independently.
@@ -60,6 +60,33 @@ export const WRAPPER_COMMANDS: Record<string, WrapperSpec> = {
     // Only flags that consume a separate value argument.
     // Boolean flags (-A, -h, -K, -k, -n, -S, -V, -v) are intentionally omitted.
     flagArgs: ["-C", "-D", "-g", "-l", "-p", "-r", "-U", "-u"],
+  },
+  run0: {
+    type: "passthrough",
+    // systemd's sudo replacement. Only options that consume a value are
+    // listed (from `run0 --help`, systemd 262); `--opt=value` needs no entry.
+    // Boolean options (-h, -V, -n, -k, -K, -v, -i, --no-ask-password,
+    // --no-pager, --slice-inherit, --via-shell, --pty, --pty-late, --pipe,
+    // --empower) are intentionally omitted.
+    flagArgs: [
+      "-u",
+      "--user",
+      "-g",
+      "--group",
+      "-D",
+      "--chdir",
+      "--nice",
+      "--machine",
+      "--unit",
+      "--property",
+      "--description",
+      "--slice",
+      "--setenv",
+      "--background",
+      "--shell-prompt-prefix",
+      "--lightweight",
+      "--area",
+    ],
   },
   nice: { type: "passthrough", flagArgs: ["-n"] },
   nohup: { type: "passthrough" },
@@ -211,6 +238,17 @@ function scanPassthroughBoundary(
 }
 
 /**
+ * The wrapper's arguments as they appear in the source, quotes and escapes
+ * kept. Re-parsing a sub-command must start from this text: joining the
+ * decoded values would split a quoted argument into several words, so
+ * `sudo sh -c 'rm -rf /'` would surface as `sh -c rm -rf /` and the inner
+ * `sh -c` would expose a bare `rm`.
+ */
+function getRawArgs(cmd: CommandRef): string[] {
+  return cmd.node.suffix.map((word) => word.text);
+}
+
+/**
  * For passthrough wrappers: skip the wrapper's own flags (and optionally
  * NAME=VALUE var assignments), then parse the remaining arguments as a
  * command string.
@@ -226,7 +264,7 @@ function extractPassthrough(
   const args = getCommandArgs(cmd);
   const i = scanPassthroughBoundary(args, flagArgs, skipVarAssignments);
   if (i >= args.length) return [];
-  return parseSubCommandString(args.slice(i).join(" "), ctx);
+  return parseSubCommandString(getRawArgs(cmd).slice(i).join(" "), ctx);
 }
 
 /**
@@ -271,9 +309,12 @@ function extractFlag(
  *
  * Example: `find . -name '*.ts' -exec rm {} \;` → parse `rm {}`
  */
-/** Collect arguments between an exec keyword and its terminator. */
+/** Collect arguments between an exec keyword and its terminator. Terminators
+ * are matched on the decoded `args`; the collected parts are the source
+ * text from `rawArgs` (see getRawArgs). */
 function collectExecCommand(
   args: string[],
+  rawArgs: string[],
   startIdx: number,
   terminators: string[] | null,
 ): { parts: string[]; nextIdx: number } {
@@ -283,7 +324,7 @@ function collectExecCommand(
     const part = args[i];
     if (part === undefined) break;
     if (terminators?.includes(part)) return { parts, nextIdx: i + 1 };
-    parts.push(part);
+    parts.push(rawArgs[i] ?? part);
     i++;
   }
   return { parts, nextIdx: i };
@@ -296,6 +337,7 @@ function extractExec(
   ctx?: ExtractCtx,
 ): CommandRef[] {
   const args = getCommandArgs(cmd);
+  const rawArgs = getRawArgs(cmd);
   const results: CommandRef[] = [];
 
   let i = 0;
@@ -303,7 +345,12 @@ function extractExec(
     const arg = args[i];
     if (arg === undefined) break;
     if (keywords.includes(arg)) {
-      const { parts, nextIdx } = collectExecCommand(args, i + 1, terminators);
+      const { parts, nextIdx } = collectExecCommand(
+        args,
+        rawArgs,
+        i + 1,
+        terminators,
+      );
       i = nextIdx;
       if (parts.length > 0) {
         results.push(...parseSubCommandString(parts.join(" "), ctx));
