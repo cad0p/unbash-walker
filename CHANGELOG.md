@@ -15,6 +15,7 @@ All notable changes to this project will be documented in this file.
 - Expose subcommand boundary metadata via SubcommandRun (closes #12)
 - Export expandTildeIfLeading from the barrel (closes #20)
 - Root-export locateSubcommandRun + SubcommandRun from the barrel (closes #22)
+- Unwrap run0, and keep quoting when re-parsing wrapped commands (closes #26)
 
 ### 🐛 Bug Fixes
 
