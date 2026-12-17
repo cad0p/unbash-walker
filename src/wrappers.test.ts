@@ -285,8 +285,10 @@ describe("expandWrapperCommands", () => {
       );
     });
 
-    it("still finds the sub-command when the duration precedes the flags", () => {
-      // GNU getopt permutes: the duration may come before -s/--signal.
+    it("still finds the sub-command when a flag follows the duration", () => {
+      // Coreutils does not permute, so this shape runs nothing; tolerating it
+      // shows an extra `gh` instead of hiding the real one. The in-loop scan is
+      // what makes it resolve — a second pass would stop at `-s`.
       const out = expanded("timeout 60 -s KILL gh pr merge 1");
       assert.ok(out.includes("gh pr merge 1"), `got: ${JSON.stringify(out)}`);
     });
@@ -337,6 +339,11 @@ describe("expandWrapperCommands", () => {
       assert.ok(out.includes("gh pr merge 1"), `got: ${JSON.stringify(out)}`);
     });
 
+    it("skips gtimeout's own flags, not only timeout's", () => {
+      const out = expanded("gtimeout -s KILL 60 gh pr merge 1");
+      assert.ok(out.includes("gh pr merge 1"), `got: ${JSON.stringify(out)}`);
+    });
+
     it("resolves a path-qualified existing wrapper (sudo)", () => {
       const out = expanded("/usr/bin/sudo gh pr merge 1");
       assert.ok(out.includes("gh pr merge 1"), `got: ${JSON.stringify(out)}`);
@@ -357,8 +364,26 @@ describe("expandWrapperCommands", () => {
       assert.ok(out.includes("gh pr merge 1"), `got: ${JSON.stringify(out)}`);
     });
 
+    it("skips gstdbuf's long mode, not only stdbuf's", () => {
+      const out = expanded("gstdbuf --output L gh pr merge 1");
+      assert.ok(out.includes("gh pr merge 1"), `got: ${JSON.stringify(out)}`);
+    });
+
     it("does not surface an inner gh for `command -v gh` (a lookup, not a run)", () => {
       const out = expanded("command -v gh");
+      assert.equal(
+        out.length,
+        1,
+        `expected one command, got: ${JSON.stringify(out)}`,
+      );
+      assert.ok(
+        !out.some((s) => s.split(" ")[0] === "gh"),
+        `gh surfaced: ${JSON.stringify(out)}`,
+      );
+    });
+
+    it("does not surface an inner gh for `command -V gh` either", () => {
+      const out = expanded("command -V gh");
       assert.equal(
         out.length,
         1,
@@ -491,6 +516,15 @@ describe("formatWrapperDisplay", () => {
   it("resolves an existing wrapper behind a path too (sudo)", () => {
     const out = formatWrapperDisplay(firstRef("/usr/bin/sudo gh pr merge 1"));
     assert.equal(out, "/usr/bin/sudo ...");
+  });
+
+  it("shows the command itself when no sub-command was found", () => {
+    // Nothing is elided because nothing was extracted: `command -v gh` only
+    // looks `gh` up, so a trailing `...` would imply a ref that never exists.
+    assert.equal(
+      formatWrapperDisplay(firstRef("command -v gh")),
+      "command -v gh",
+    );
   });
 
   it("falls back to formatCommand for a non-wrapper", () => {
