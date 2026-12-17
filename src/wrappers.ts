@@ -7,7 +7,7 @@ import { parse as parseBash } from "unbash";
 import type { ExtractCtx } from "./extract.ts";
 import { createExtractCtx, extractAllCommandsFromAST } from "./extract.ts";
 import { formatCommand } from "./format.ts";
-import { getCommandArgs, getCommandName } from "./resolve.ts";
+import { getBasename, getCommandArgs, getCommandName } from "./resolve.ts";
 import type { CommandRef } from "./types.ts";
 
 /**
@@ -16,7 +16,9 @@ import type { CommandRef } from "./types.ts";
  * - "passthrough": The first non-flag/non-var-assignment argument (and everything
  *   after it) is a sub-command with its own arguments. Flags that consume a value
  *   are listed in `flagArgs` so we can skip past their values.
- *   Examples: xargs, sudo, run0, nice, nohup, env, strace
+ *   Wrappers whose own leading positional words are values (not the
+ *   sub-command) declare how many in `leadingPositionals`.
+ *   Examples: xargs, sudo, run0, nice, nohup, env, strace, timeout, stdbuf
  *
  * - "flag": A specific flag (e.g. `-c`) takes a string argument that is parsed
  *   as a bash script. The resulting commands are extracted and checked independently.
@@ -28,13 +30,30 @@ import type { CommandRef } from "./types.ts";
  *   Example: fd . -e ts -x rm {}    (keywords: ["-x", "--exec", "-X", "--exec-batch"], terminators: null)
  */
 export type WrapperSpec =
-  | { type: "passthrough"; flagArgs?: string[]; skipVarAssignments?: boolean }
+  | {
+      type: "passthrough";
+      flagArgs?: string[];
+      skipVarAssignments?: boolean;
+      /** Leading positional words that are the wrapper's own values, not the
+       * sub-command: `timeout 60 git push` has one (the duration). They are
+       * only spent on words that do not start with `-`.
+       * Default: 0. */
+      leadingPositionals?: number;
+    }
   | { type: "flag"; flag: string; flagArgs?: string[] }
   | { type: "exec"; keywords: string[]; terminators: string[] | null };
 
+/** Value-consuming flags of GNU `timeout` and its mac twin `gtimeout`. */
+const TIMEOUT_FLAG_ARGS = ["-s", "--signal", "-k", "--kill-after"];
+/** Value-consuming flags of GNU `stdbuf` and its mac twin `gstdbuf`. */
+const STDBUF_FLAG_ARGS = ["-i", "--input", "-o", "--output", "-e", "--error"];
+
 /**
  * Registry of wrapper commands and how to extract sub-commands from them.
- * Key is the command name (as it appears in the AST).
+ * Key is the command's BASENAME: lookups fall back to `getBasename`, so
+ * `/opt/homebrew/bin/timeout` finds `timeout`. A caller who extends this
+ * exported record at runtime keeps working — an exact key wins and the
+ * basename is only the fallback.
  */
 export const WRAPPER_COMMANDS: Record<string, WrapperSpec> = {
   xargs: {
@@ -104,6 +123,37 @@ export const WRAPPER_COMMANDS: Record<string, WrapperSpec> = {
     type: "passthrough",
     flagArgs: ["-o", "-O", "-p", "-S", "-e", "-E"],
   },
+  // GNU coreutils `timeout DURATION COMMAND [ARG]...`: the duration is the
+  // wrapper's own first positional. -s/--signal and -k/--kill-after consume a
+  // value; short AND long spellings are listed because takesValue compares
+  // with the dashes stripped. Boolean flags (--foreground, --preserve-status,
+  // -v/--verbose) are intentionally omitted.
+  timeout: {
+    type: "passthrough",
+    leadingPositionals: 1,
+    flagArgs: TIMEOUT_FLAG_ARGS,
+  },
+  // coreutils-on-mac name for `timeout` — same argument shape.
+  gtimeout: {
+    type: "passthrough",
+    leadingPositionals: 1,
+    flagArgs: TIMEOUT_FLAG_ARGS,
+  },
+  // coreutils `stdbuf [OPTION]... COMMAND`: -i/--input, -o/--output and
+  // -e/--error each consume a buffering mode (`-oL`, `-o L`, `--output=L`
+  // all mean the same). Boolean flags (--help, --version) omitted.
+  stdbuf: {
+    type: "passthrough",
+    flagArgs: STDBUF_FLAG_ARGS,
+  },
+  // coreutils-on-mac name for `stdbuf` — same argument shape.
+  gstdbuf: {
+    type: "passthrough",
+    flagArgs: STDBUF_FLAG_ARGS,
+  },
+  // POSIX `command`: -v/-V take the name to LOOK UP and never run it, so
+  // `command -v gh` must not surface an inner `gh`. -p is boolean.
+  command: { type: "passthrough", flagArgs: ["-v", "-V"] },
   bash: {
     type: "flag",
     flag: "-c",
@@ -159,8 +209,12 @@ function doExpand(
   const result: CommandRef[] = [...commands];
 
   for (const cmd of commands) {
-    const name = getCommandName(cmd);
-    const spec = WRAPPER_COMMANDS[name];
+    // Look the spec up by BASENAME (the written name is tried first, so a
+    // caller's own path-shaped key still matches): an operator bounding a
+    // command writes the full path (`/opt/homebrew/bin/timeout`,
+    // `/usr/bin/sudo`). The trade is that a local script named `timeout`
+    // unwraps as coreutils `timeout` — that shows the guard more, never less.
+    const spec = getWrapperSpec(cmd);
     if (!spec) continue;
 
     const subCommands = extractSubCommands(cmd, spec, ctx);
@@ -174,6 +228,26 @@ function doExpand(
 }
 
 /**
+ * Registry lookup that never yields an `Object.prototype` member. A command
+ * named `toString` or `constructor` is a plausible filename, and the proto
+ * member is truthy but has no `type`, which would throw in the switch.
+ *
+ * The written name is tried first and the basename second: the registry's own
+ * keys are basenames, so `/opt/homebrew/bin/timeout` finds `timeout`, while a
+ * caller who extended the exported record with a path-shaped key keeps it.
+ */
+function getWrapperSpec(cmd: CommandRef): WrapperSpec | undefined {
+  const written = getCommandName(cmd);
+  if (Object.hasOwn(WRAPPER_COMMANDS, written)) {
+    return WRAPPER_COMMANDS[written];
+  }
+  const basename = getBasename(cmd);
+  return Object.hasOwn(WRAPPER_COMMANDS, basename)
+    ? WRAPPER_COMMANDS[basename]
+    : undefined;
+}
+
+/**
  * Extract sub-commands from a wrapper command based on its spec.
  */
 function extractSubCommands(
@@ -183,12 +257,7 @@ function extractSubCommands(
 ): CommandRef[] {
   switch (spec.type) {
     case "passthrough":
-      return extractPassthrough(
-        cmd,
-        spec.flagArgs,
-        spec.skipVarAssignments ?? false,
-        ctx,
-      );
+      return extractPassthrough(cmd, spec, ctx);
     case "flag":
       return extractFlag(cmd, spec.flag, spec.flagArgs, ctx);
     case "exec":
@@ -205,13 +274,16 @@ function extractSubCommands(
  * 2. Flags with separate values: -n 1, -u root
  * 3. Long flags with values: --rcfile=file, --rcfile file
  * 4. NAME=VALUE var assignments (for env and similar)
+ * 5. The wrapper's own leading positionals: timeout's duration
  */
 function scanPassthroughBoundary(
   args: string[],
   flagArgs?: string[],
   skipVarAssignments = false,
+  leadingPositionals = 0,
 ): number {
   let i = 0;
+  let positionalsLeft = leadingPositionals;
   while (i < args.length) {
     const arg = args[i];
     if (arg === undefined) break;
@@ -221,7 +293,19 @@ function scanPassthroughBoundary(
       continue;
     }
 
-    if (!arg.startsWith("-")) break;
+    if (!arg.startsWith("-")) {
+      if (positionalsLeft > 0) {
+        // Spend the budget inside the scan, not in a second pass, so a flag
+        // placed AFTER the wrapper's own positional cannot turn that value
+        // into the command: `timeout 60 -s KILL gh pr merge 1` still resolves
+        // `gh`. Coreutils itself does not permute, so that shape runs nothing
+        // — the tolerance costs an extra ref, which is the safe direction.
+        positionalsLeft--;
+        i++;
+        continue;
+      }
+      break;
+    }
 
     const span = flagSpan(arg, i, args, flagArgs);
     if (
@@ -257,12 +341,20 @@ function getRawArgs(cmd: CommandRef): string[] {
  */
 function extractPassthrough(
   cmd: CommandRef,
-  flagArgs?: string[],
-  skipVarAssignments = false,
+  spec: {
+    flagArgs?: string[];
+    skipVarAssignments?: boolean;
+    leadingPositionals?: number;
+  },
   ctx?: ExtractCtx,
 ): CommandRef[] {
   const args = getCommandArgs(cmd);
-  const i = scanPassthroughBoundary(args, flagArgs, skipVarAssignments);
+  const i = scanPassthroughBoundary(
+    args,
+    spec.flagArgs,
+    spec.skipVarAssignments ?? false,
+    spec.leadingPositionals ?? 0,
+  );
   if (i >= args.length) return [];
   return parseSubCommandString(getRawArgs(cmd).slice(i).join(" "), ctx);
 }
@@ -433,14 +525,19 @@ function flagSpan(
  * Example: `find . -exec rm {} \;` → `find . -exec ...`
  */
 export function formatWrapperDisplay(cmd: CommandRef): string {
+  // The WRITTEN name keeps the display faithful (`/opt/homebrew/bin/timeout`);
+  // the spec is looked up exactly like the expansion does, basename included.
   const name = getCommandName(cmd);
   const args = getCommandArgs(cmd);
-  const spec = WRAPPER_COMMANDS[name];
+  const spec = getWrapperSpec(cmd);
   if (!spec) return formatCommand(cmd);
 
   switch (spec.type) {
-    case "passthrough":
-      return formatPassthroughDisplay(name, args, spec);
+    case "passthrough": {
+      // No sub-command found: render the command itself (redirects included)
+      // rather than an elision that implies something was extracted.
+      return formatPassthroughDisplay(name, args, spec) ?? formatCommand(cmd);
+    }
     case "flag":
       return formatFlagDisplay(name, args, spec);
     case "exec":
@@ -451,13 +548,19 @@ export function formatWrapperDisplay(cmd: CommandRef): string {
 function formatPassthroughDisplay(
   name: string,
   args: string[],
-  spec: { flagArgs?: string[]; skipVarAssignments?: boolean },
-): string {
+  spec: {
+    flagArgs?: string[];
+    skipVarAssignments?: boolean;
+    leadingPositionals?: number;
+  },
+): string | null {
   const i = scanPassthroughBoundary(
     args,
     spec.flagArgs,
-    spec.skipVarAssignments,
+    spec.skipVarAssignments ?? false,
+    spec.leadingPositionals ?? 0,
   );
+  if (i >= args.length) return null;
   return [name, ...args.slice(0, i), "..."].join(" ");
 }
 
